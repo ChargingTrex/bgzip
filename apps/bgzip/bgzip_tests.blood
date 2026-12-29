@@ -1,6 +1,6 @@
 namespace bgzip
 
-priv fn run_cli(line: str) -> str needs { std.sys.Fs } {
+priv fn run_cli(line: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
     let words = line.split(" ")
     let outcome: Result<str, Failure> = try {
         let cfg = parse_args(words)?
@@ -13,7 +13,7 @@ priv fn run_cli(line: str) -> str needs { std.sys.Fs } {
 }
 
 test "compress, test, list, and decompress round-trip in MemFs" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
         std.sys.write_text("/sample.txt", "blood blood blood gzip compression test 1234567890\n")?
         assert run_cli("-k /sample.txt") == ""
         assert std.sys.Fs.exists("/sample.txt.gz")?
@@ -22,5 +22,90 @@ test "compress, test, list, and decompress round-trip in MemFs" {
         assert run_cli("-d -k /sample.txt.gz -o /restored.txt") == ""
         let restored = std.sys.Fs.read_regular_bounded("/restored.txt", 1024)?
         assert restored.to_str()? == "blood blood blood gzip compression test 1234567890\n"
+    }
+}
+
+test "bundled short flags (-dk, -kv, -kf9, -tf)" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("/b.txt", "bundled flags test payload repeated repeated repeated\n")?
+        assert run_cli("-kv /b.txt") == ""
+        assert std.sys.Fs.exists("/b.txt.gz")?
+        assert run_cli("-tf /b.txt.gz") == "/b.txt.gz: OK\n"
+        assert run_cli("-kf9 /b.txt") == ""
+        assert run_cli("-dk -f -o /b_out.txt /b.txt.gz") == ""
+        let restored = std.sys.Fs.read_regular_bounded("/b_out.txt", 1024)?
+        assert restored.to_str()? == "bundled flags test payload repeated repeated repeated\n"
+        assert std.sys.Fs.exists("/b.txt.gz")?
+    }
+}
+
+test "no-name (-n) omits FNAME and zeroes mtime" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("/secret.txt", "no header metadata please\n")?
+        assert run_cli("-nk /secret.txt") == ""
+        let bytes = std.sys.Fs.read_regular_bounded("/secret.txt.gz", 1024)?
+        let info = gzip.inspect(bytes.view_of())?
+        assert info.name is .None
+        assert info.mtime == 0u32
+    }
+}
+
+test "custom suffix (-S and --suffix) round-trip" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("/doc.txt", "custom suffix content content content\n")?
+        assert run_cli("-k -S .z /doc.txt") == ""
+        assert std.sys.Fs.exists("/doc.txt.z")?
+        assert run_cli("-dk -f -S .z /doc.txt.z") == ""
+        let restored = std.sys.Fs.read_regular_bounded("/doc.txt", 1024)?
+        assert restored.to_str()? == "custom suffix content content content\n"
+
+        assert run_cli("-kf --suffix=.bgz /doc.txt") == ""
+        assert std.sys.Fs.exists("/doc.txt.bgz")?
+        assert run_cli("-d -f --suffix=.bgz /doc.txt.bgz") == ""
+        assert !std.sys.Fs.exists("/doc.txt.bgz")?
+    }
+}
+
+test "recursive (-r) compresses and decompresses directory tree" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/tree/sub")?
+        std.sys.write_text("/tree/a.txt", "alpha alpha alpha\n")?
+        std.sys.write_text("/tree/sub/b.txt", "beta beta beta\n")?
+        assert run_cli("-r /tree") == ""
+        assert std.sys.Fs.exists("/tree/a.txt.gz")?
+        assert std.sys.Fs.exists("/tree/sub/b.txt.gz")?
+        assert !std.sys.Fs.exists("/tree/a.txt")?
+        assert !std.sys.Fs.exists("/tree/sub/b.txt")?
+        assert run_cli("-dr /tree") == ""
+        assert std.sys.Fs.exists("/tree/a.txt")?
+        assert std.sys.Fs.exists("/tree/sub/b.txt")?
+        assert !std.sys.Fs.exists("/tree/a.txt.gz")?
+        assert !std.sys.Fs.exists("/tree/sub/b.txt.gz")?
+    }
+}
+
+test "--fast, --best, and -V/--version" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let ver = run_cli("-V")
+        assert ver == "bgzip 0.1.0 (pure Blood 0.0.26)\n"
+        assert run_cli("--version") == ver
+
+        std.sys.write_text("/data.txt", "speed vs ratio speed vs ratio speed vs ratio\n")?
+        assert run_cli("--fast -k -o /fast.gz /data.txt") == ""
+        assert run_cli("--best -k -o /best.gz /data.txt") == ""
+        let f_bytes = std.sys.Fs.read_regular_bounded("/fast.gz", 1024)?
+        let b_bytes = std.sys.Fs.read_regular_bounded("/best.gz", 1024)?
+        assert gzip.decompress(f_bytes.view_of())? == gzip.decompress(b_bytes.view_of())?
+    }
+}
+
+test "-q suppresses test output and -c flag parses" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("/q.txt", "quiet check\n")?
+        assert run_cli("-k /q.txt") == ""
+        assert run_cli("-qt /q.txt.gz") == ""
+        let cfg = parse_args(["-dc", "/q.txt.gz"])?
+        assert cfg.decompress
+        assert cfg.to_stdout
     }
 }

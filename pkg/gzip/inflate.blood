@@ -1,7 +1,35 @@
-/// Pure-Blood RFC 1951 INFLATE decoder (stored, fixed Huffman, and dynamic Huffman blocks).
+/// Pure-Blood RFC 1951 INFLATE decoder (stored, fixed Huffman, and dynamic Huffman blocks)
+/// with 9-bit direct lookup tables and bulk bit refills.
 namespace gzip
 
 priv const MAX_BITS: u64 = 15
+priv const FAST_BITS: u32 = 9u32
+priv const FAST_SIZE: u64 = 512
+priv const FAST_MASK: u64 = 511u64
+
+priv const INF_LEN_BASE: [u64; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+]
+
+priv const INF_LEN_EXTRA: [u32; 29] = [
+    0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32, 2u32,
+    3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32, 5u32, 5u32, 5u32, 5u32, 0u32
+]
+
+priv const INF_DIST_BASE: [u64; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+]
+
+priv const INF_DIST_EXTRA: [u32; 30] = [
+    0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32, 6u32,
+    7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32, 11u32, 11u32, 12u32, 12u32, 13u32, 13u32
+]
+
+priv const INF_CL_ORDER: [u64; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+]
 
 @derive(Copy)
 priv struct BitReader {
@@ -15,14 +43,51 @@ priv fn BitReader.new(data: [u8], start: u64) -> BitReader {
     BitReader { data: data, pos: start, buf: 0, bits: 0 }
 }
 
-priv fn BitReader.read_bits(mut r: BitReader, count: u32) -> u32 fails { Error } {
-    while r.bits < count {
-        if r.pos >= r.data.len() {
-            fail .UnexpectedEof
-        }
+/// Refills `r.buf` up to 56-63 bits when input bytes are available.
+@inline(always)
+priv fn BitReader.refill(mut r: BitReader) {
+    let n = r.data.len()
+    if r.bits <= 8u32 && r.pos + 7 <= n {
+        let p = r.pos
+        let b0 = r.data[p].to_u64()
+        let b1 = r.data[p + 1].to_u64() << 8
+        let b2 = r.data[p + 2].to_u64() << 16
+        let b3 = r.data[p + 3].to_u64() << 24
+        let b4 = r.data[p + 4].to_u64() << 32
+        let b5 = r.data[p + 5].to_u64() << 40
+        let b6 = r.data[p + 6].to_u64() << 48
+        r.buf = r.buf | ((b0 | b1 | b2 | b3 | b4 | b5 | b6) << r.bits.to_u64())
+        r.pos = p + 7
+        r.bits += 56u32
+        return
+    }
+    while r.bits <= 48u32 && r.pos + 2 <= n {
+        let p = r.pos
+        let w = r.data[p].to_u64() | (r.data[p + 1].to_u64() << 8)
+        r.buf = r.buf | (w << r.bits.to_u64())
+        r.pos = p + 2
+        r.bits += 16u32
+    }
+    if r.bits <= 56u32 && r.pos < n {
         r.buf = r.buf | (r.data[r.pos].to_u64() << r.bits.to_u64())
         r.pos += 1
         r.bits += 8u32
+    }
+}
+
+@inline(always)
+priv fn BitReader.read_bits(mut r: BitReader, count: u32) -> u32 fails { Error } {
+    if count == 0u32 { return 0u32 }
+    if r.bits < count {
+        r.refill()
+        while r.bits < count {
+            if r.pos >= r.data.len() {
+                fail .UnexpectedEof
+            }
+            r.buf = r.buf | (r.data[r.pos].to_u64() << r.bits.to_u64())
+            r.pos += 1
+            r.bits += 8u32
+        }
     }
     let mask = (1u64 << count.to_u64()) - 1u64
     let val = (r.buf & mask).to_u32()
@@ -59,10 +124,21 @@ priv fn BitReader.byte_position(r: BitReader) -> u64 {
     r.pos - (r.bits / 8u32).to_u64()
 }
 
-/// Canonical Huffman table (supports up to 15-bit codes).
+/// Canonical Huffman table with 9-bit direct lookup table (`(sym << 4) | len`, `0` for len > 9).
 priv struct HuffTable {
-    priv counts: Vec<u32>   // number of codes of each bit length (0..=15)
-    priv symbols: Vec<u32>  // symbols sorted by canonical code order
+    priv fast: Vec<u32>
+    priv counts: Vec<u32>
+    priv symbols: Vec<u32>
+}
+
+priv fn reverse_low_bits(code: u32, len: u64) -> u64 {
+    let rev: u64 = 0
+    let c = code.to_u64()
+    for _ in 0..len {
+        rev = (rev << 1) | (c & 1)
+        c = c >> 1
+    }
+    rev
 }
 
 priv fn HuffTable.build(lengths: [u8]) -> HuffTable fails { Error } {
@@ -72,8 +148,9 @@ priv fn HuffTable.build(lengths: [u8]) -> HuffTable fails { Error } {
         if l > MAX_BITS { fail .InvalidStream { reason: "huffman code length exceeds 15" } }
         counts[l] += 1u32
     }
+    let fast: Vec<u32> = Vec.filled(FAST_SIZE, 0u32)
     if counts[0] == lengths.len().to_u32() {
-        return HuffTable { counts: counts, symbols: [] }
+        return HuffTable { fast: fast, counts: counts, symbols: [] }
     }
 
     // Check for over-subscribed code tree
@@ -103,15 +180,48 @@ priv fn HuffTable.build(lengths: [u8]) -> HuffTable fails { Error } {
         }
     }
 
-    HuffTable { counts: counts, symbols: symbols }
+    // Populate 9-bit LSB-first fast lookup table: (sym << 4) | len
+    let code: u32 = 0u32
+    let idx: u64 = 0
+    let fast_max = FAST_BITS.to_u64()
+    for bits in 1..(fast_max + 1) {
+        let cnt = counts[bits].to_u64()
+        let step = 1u64 << bits
+        for _ in 0..cnt {
+            let sym = symbols[idx]
+            let entry = (sym << 4u32) | bits.to_u32()
+            let rev = reverse_low_bits(code, bits)
+            let slot = rev
+            while slot < FAST_SIZE {
+                fast[slot] = entry
+                slot += step
+            }
+            code += 1u32
+            idx += 1
+        }
+        code = code << 1u32
+    }
+
+    HuffTable { fast: fast, counts: counts, symbols: symbols }
 }
 
-priv fn HuffTable.decode(t: HuffTable, mut r: BitReader) -> u32 fails { Error } {
+/// Slow canonical decode path for 10..15-bit codes (or near EOF when `r.bits < 9`).
+priv fn HuffTable.decode_slow(t: HuffTable, mut r: BitReader) -> u32 fails { Error } {
     let code: i64 = 0
     let first: i64 = 0
     let index: i64 = 0
     for bits in 1..(MAX_BITS + 1) {
-        code = code | r.read_bits(1u32)?.to_i64()
+        if r.bits == 0u32 {
+            if r.pos >= r.data.len() {
+                fail .UnexpectedEof
+            }
+            r.buf = r.data[r.pos].to_u64()
+            r.pos += 1
+            r.bits = 8u32
+        }
+        code = code | (r.buf & 1u64).to_i64()
+        r.buf = r.buf >> 1u64
+        r.bits -= 1u32
         let count = t.counts[bits].to_i64()
         if code - count < first {
             return t.symbols[(index + (code - first)).to_u64()]
@@ -121,6 +231,23 @@ priv fn HuffTable.decode(t: HuffTable, mut r: BitReader) -> u32 fails { Error } 
         code = code << 1
     }
     fail .InvalidStream { reason: "invalid huffman code" }
+}
+
+@inline(always)
+priv fn HuffTable.decode(t: HuffTable, mut r: BitReader) -> u32 fails { Error } {
+    if r.bits < FAST_BITS {
+        r.refill()
+    }
+    let entry = t.fast[r.buf & FAST_MASK]
+    if entry != 0u32 {
+        let clen = entry & 15u32
+        if clen <= r.bits {
+            r.buf = r.buf >> clen.to_u64()
+            r.bits -= clen
+            return entry >> 4u32
+        }
+    }
+    t.decode_slow(mut r)?
 }
 
 priv fn build_fixed_litlen_table() -> HuffTable fails { Error } {
@@ -138,45 +265,142 @@ priv fn build_fixed_dist_table() -> HuffTable fails { Error } {
 }
 
 priv fn decode_huffman_block(mut r: BitReader, litlen: HuffTable, dist_tbl: HuffTable, mut out: Vec<u8>) fails { Error } {
-    let len_base: Vec<u64> = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
-    ]
-    let len_extra: Vec<u32> = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
-    ]
-    let dist_base: Vec<u64> = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
-    ]
-    let dist_extra: Vec<u32> = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
-    ]
+    let n = r.data.len()
+    let lit_fast = litlen.fast.view_of()
+    let dist_fast = dist_tbl.fast.view_of()
+    let pos = r.pos
+    let buf = r.buf
+    let bits = r.bits
 
     while true {
-        let sym = litlen.decode(mut r)?
+        // Keep the bit buffer well-fed in local registers (max 63 bits)
+        if bits < 16u32 && pos + 6 <= n {
+            let b0 = r.data[pos].to_u64()
+            let b1 = r.data[pos + 1].to_u64() << 8
+            let b2 = r.data[pos + 2].to_u64() << 16
+            let b3 = r.data[pos + 3].to_u64() << 24
+            let b4 = r.data[pos + 4].to_u64() << 32
+            let b5 = r.data[pos + 5].to_u64() << 40
+            buf = buf | ((b0 | b1 | b2 | b3 | b4 | b5) << bits.to_u64())
+            pos += 6
+            bits += 48u32
+        }
+
+        let entry = lit_fast[buf & FAST_MASK]
+        let sym: u32 = 0u32
+        if entry != 0u32 && (entry & 15u32) <= bits {
+            let clen = entry & 15u32
+            buf = buf >> clen.to_u64()
+            bits -= clen
+            sym = entry >> 4u32
+        } else {
+            r.pos = pos
+            r.buf = buf
+            r.bits = bits
+            sym = litlen.decode(mut r)?
+            pos = r.pos
+            buf = r.buf
+            bits = r.bits
+        }
+
         if sym < 256u32 {
             out.push(sym.to_u8())
         } else if sym == 256u32 {
+            r.pos = pos
+            r.buf = buf
+            r.bits = bits
             return
         } else if sym <= 285u32 {
             let lidx = (sym - 257u32).to_u64()
-            let length = len_base[lidx] + r.read_bits(len_extra[lidx])?.to_u64()
-            let dsym = dist_tbl.decode(mut r)?
+            let lextra = INF_LEN_EXTRA[lidx]
+            let length = INF_LEN_BASE[lidx]
+            if lextra > 0u32 {
+                if bits < lextra {
+                    r.pos = pos
+                    r.buf = buf
+                    r.bits = bits
+                    r.refill()
+                    pos = r.pos
+                    buf = r.buf
+                    bits = r.bits
+                }
+                if bits < lextra { fail .UnexpectedEof }
+                length += buf & ((1u64 << lextra.to_u64()) - 1u64)
+                buf = buf >> lextra.to_u64()
+                bits -= lextra
+            }
+
+            if bits < 16u32 && pos + 6 <= n {
+                let b0 = r.data[pos].to_u64()
+                let b1 = r.data[pos + 1].to_u64() << 8
+                let b2 = r.data[pos + 2].to_u64() << 16
+                let b3 = r.data[pos + 3].to_u64() << 24
+                let b4 = r.data[pos + 4].to_u64() << 32
+                let b5 = r.data[pos + 5].to_u64() << 40
+                buf = buf | ((b0 | b1 | b2 | b3 | b4 | b5) << bits.to_u64())
+                pos += 6
+                bits += 48u32
+            }
+
+            let dentry = dist_fast[buf & FAST_MASK]
+            let dsym: u32 = 0u32
+            if dentry != 0u32 && (dentry & 15u32) <= bits {
+                let dlen = dentry & 15u32
+                buf = buf >> dlen.to_u64()
+                bits -= dlen
+                dsym = dentry >> 4u32
+            } else {
+                r.pos = pos
+                r.buf = buf
+                r.bits = bits
+                dsym = dist_tbl.decode(mut r)?
+                pos = r.pos
+                buf = r.buf
+                bits = r.bits
+            }
+
             if dsym >= 30u32 {
                 fail .InvalidStream { reason: "invalid distance symbol $dsym" }
             }
             let didx = dsym.to_u64()
-            let dist = dist_base[didx] + r.read_bits(dist_extra[didx])?.to_u64()
-            if dist == 0 || dist > out.len() {
-                fail .InvalidStream { reason: "distance $dist exceeds output size ${out.len()}" }
+            let dextra = INF_DIST_EXTRA[didx]
+            let dist = INF_DIST_BASE[didx]
+            if dextra > 0u32 {
+                if bits < dextra {
+                    r.pos = pos
+                    r.buf = buf
+                    r.bits = bits
+                    r.refill()
+                    pos = r.pos
+                    buf = r.buf
+                    bits = r.bits
+                }
+                if bits < dextra { fail .UnexpectedEof }
+                dist += buf & ((1u64 << dextra.to_u64()) - 1u64)
+                buf = buf >> dextra.to_u64()
+                bits -= dextra
             }
-            // Byte-by-byte copy handles overlapping matches (dist < length)
-            for _ in 0..length {
-                let b = out[out.len() - dist]
-                out.push(b)
+
+            let old_len = out.len()
+            if dist == 0 || dist > old_len {
+                fail .InvalidStream { reason: "distance $dist exceeds output size $old_len" }
+            }
+
+            if dist == 1 {
+                let fill = out[old_len - 1]
+                out.resize_u8(old_len + length, fill)
+            } else if length > 24 && dist >= length {
+                let src = old_len - dist
+                out.resize_u8(old_len + length, 0u8)
+                out.copy_within(old_len, src, length)
+            } else {
+                let src = old_len - dist
+                let i: u64 = 0
+                while i < length {
+                    let b = out[src + i]
+                    out.push(b)
+                    i += 1
+                }
             }
         } else {
             fail .InvalidStream { reason: "invalid literal/length symbol $sym" }
@@ -192,10 +416,9 @@ priv fn decode_dynamic_block(mut r: BitReader, mut out: Vec<u8>) fails { Error }
         fail .InvalidStream { reason: "dynamic header counts out of range" }
     }
 
-    let order: Vec<u64> = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
     let cl_lengths: Vec<u8> = Vec.filled(19, 0u8)
     for i in 0..hclen {
-        cl_lengths[order[i]] = r.read_bits(3u32)?.to_u8()
+        cl_lengths[INF_CL_ORDER[i]] = r.read_bits(3u32)?.to_u8()
     }
     let cl_table = HuffTable.build(cl_lengths.view_of())?
 
@@ -248,10 +471,12 @@ pub struct InflateResult {
     pub next_offset: u64
 }
 
-/// Decodes a raw RFC 1951 DEFLATE stream starting at `start` in `data`.
-pub fn inflate_at(data: [u8], start: u64) -> InflateResult fails { Error } {
+/// Decodes a raw RFC 1951 DEFLATE stream starting at `start` in `data` with an output capacity hint.
+pub fn inflate_at_hint(data: [u8], start: u64, cap_hint: u64) -> InflateResult fails { Error } {
     let r = BitReader.new(data, start)
-    let out: Vec<u8> = Vec.with_capacity(data.len() * 2)
+    let rem = if data.len() > start { data.len() - start } else { 0 }
+    let cap = if cap_hint > rem { cap_hint } else { rem * 4 + 64 }
+    let out: Vec<u8> = Vec.with_capacity(cap)
 
     let bfinal: u32 = 0
     while bfinal == 0u32 {
@@ -268,8 +493,22 @@ pub fn inflate_at(data: [u8], start: u64) -> InflateResult fails { Error } {
             if (len16 ^ 0xffffu32) != nlen16 {
                 fail .InvalidStream { reason: "stored block length check failed" }
             }
-            for _ in 0..len16.to_u64() {
-                out.push(r.read_aligned_byte()?)
+            let count = len16.to_u64()
+            // Drain any buffered whole bytes first, then bulk-copy remainder
+            let copied: u64 = 0
+            while copied < count && r.bits >= 8u32 {
+                out.push((r.buf & 0xffu64).to_u8())
+                r.buf = r.buf >> 8u64
+                r.bits -= 8u32
+                copied += 1
+            }
+            let left = count - copied
+            if left > 0 {
+                if r.pos + left > r.data.len() {
+                    fail .UnexpectedEof
+                }
+                out.push_bytes(r.data[r.pos..r.pos + left])
+                r.pos += left
             }
         } else if btype == 1u32 {
             let lit = build_fixed_litlen_table()?
@@ -286,7 +525,12 @@ pub fn inflate_at(data: [u8], start: u64) -> InflateResult fails { Error } {
     InflateResult { bytes: out, next_offset: r.byte_position() }
 }
 
+/// Decodes a raw RFC 1951 DEFLATE stream starting at `start` in `data`.
+pub fn inflate_at(data: [u8], start: u64) -> InflateResult fails { Error } {
+    inflate_at_hint(data, start, 0)?
+}
+
 /// Decodes a raw RFC 1951 DEFLATE stream.
 pub fn inflate(data: [u8]) -> Vec<u8> fails { Error } {
-    inflate_at(data, 0)?.bytes
+    inflate_at_hint(data, 0, 0)?.bytes
 }

@@ -2,12 +2,128 @@
 namespace gzip
 
 priv const MAX_WINDOW: u64 = 32768
+priv const WINDOW_MASK: u64 = 32767
 priv const MAX_MATCH: u64 = 258
 priv const MIN_MATCH: u64 = 3
-priv const HASH_BITS: u32 = 15u32
 priv const HASH_SIZE: u64 = 32768
 priv const HASH_MASK: u64 = 32767
 priv const NIL_POS: u32 = 0xffffffffu32
+
+priv const FIXED_CODE: [u32; 288] = [
+    12u32, 140u32, 76u32, 204u32, 44u32, 172u32, 108u32, 236u32, 28u32, 156u32, 92u32, 220u32, 60u32, 188u32, 124u32, 252u32,
+    2u32, 130u32, 66u32, 194u32, 34u32, 162u32, 98u32, 226u32, 18u32, 146u32, 82u32, 210u32, 50u32, 178u32, 114u32, 242u32,
+    10u32, 138u32, 74u32, 202u32, 42u32, 170u32, 106u32, 234u32, 26u32, 154u32, 90u32, 218u32, 58u32, 186u32, 122u32, 250u32,
+    6u32, 134u32, 70u32, 198u32, 38u32, 166u32, 102u32, 230u32, 22u32, 150u32, 86u32, 214u32, 54u32, 182u32, 118u32, 246u32,
+    14u32, 142u32, 78u32, 206u32, 46u32, 174u32, 110u32, 238u32, 30u32, 158u32, 94u32, 222u32, 62u32, 190u32, 126u32, 254u32,
+    1u32, 129u32, 65u32, 193u32, 33u32, 161u32, 97u32, 225u32, 17u32, 145u32, 81u32, 209u32, 49u32, 177u32, 113u32, 241u32,
+    9u32, 137u32, 73u32, 201u32, 41u32, 169u32, 105u32, 233u32, 25u32, 153u32, 89u32, 217u32, 57u32, 185u32, 121u32, 249u32,
+    5u32, 133u32, 69u32, 197u32, 37u32, 165u32, 101u32, 229u32, 21u32, 149u32, 85u32, 213u32, 53u32, 181u32, 117u32, 245u32,
+    13u32, 141u32, 77u32, 205u32, 45u32, 173u32, 109u32, 237u32, 29u32, 157u32, 93u32, 221u32, 61u32, 189u32, 125u32, 253u32,
+    19u32, 275u32, 147u32, 403u32, 83u32, 339u32, 211u32, 467u32, 51u32, 307u32, 179u32, 435u32, 115u32, 371u32, 243u32, 499u32,
+    11u32, 267u32, 139u32, 395u32, 75u32, 331u32, 203u32, 459u32, 43u32, 299u32, 171u32, 427u32, 107u32, 363u32, 235u32, 491u32,
+    27u32, 283u32, 155u32, 411u32, 91u32, 347u32, 219u32, 475u32, 59u32, 315u32, 187u32, 443u32, 123u32, 379u32, 251u32, 507u32,
+    7u32, 263u32, 135u32, 391u32, 71u32, 327u32, 199u32, 455u32, 39u32, 295u32, 167u32, 423u32, 103u32, 359u32, 231u32, 487u32,
+    23u32, 279u32, 151u32, 407u32, 87u32, 343u32, 215u32, 471u32, 55u32, 311u32, 183u32, 439u32, 119u32, 375u32, 247u32, 503u32,
+    15u32, 271u32, 143u32, 399u32, 79u32, 335u32, 207u32, 463u32, 47u32, 303u32, 175u32, 431u32, 111u32, 367u32, 239u32, 495u32,
+    31u32, 287u32, 159u32, 415u32, 95u32, 351u32, 223u32, 479u32, 63u32, 319u32, 191u32, 447u32, 127u32, 383u32, 255u32, 511u32,
+    0u32, 64u32, 32u32, 96u32, 16u32, 80u32, 48u32, 112u32, 8u32, 72u32, 40u32, 104u32, 24u32, 88u32, 56u32, 120u32,
+    4u32, 68u32, 36u32, 100u32, 20u32, 84u32, 52u32, 116u32, 3u32, 131u32, 67u32, 195u32, 35u32, 163u32, 99u32, 227u32
+]
+
+priv const FIXED_LEN: [u32; 288] = [
+    8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32,
+    8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32,
+    8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32,
+    8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32,
+    8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32,
+    8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32,
+    8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32,
+    8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32,
+    8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32,
+    9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32,
+    9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32,
+    9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32,
+    9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32,
+    9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32,
+    9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32,
+    9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32,
+    7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32,
+    7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32, 8u32
+]
+
+priv const LEN_CODE: [u32; 259] = [
+    0u32, 0u32, 0u32, 64u32, 32u32, 96u32, 16u32, 80u32, 48u32, 112u32, 8u32, 72u32, 200u32, 40u32, 168u32, 104u32,
+    232u32, 24u32, 152u32, 88u32, 216u32, 344u32, 472u32, 56u32, 184u32, 312u32, 440u32, 120u32, 248u32, 376u32, 504u32, 4u32,
+    132u32, 260u32, 388u32, 68u32, 196u32, 324u32, 452u32, 580u32, 708u32, 836u32, 964u32, 36u32, 164u32, 292u32, 420u32, 548u32,
+    676u32, 804u32, 932u32, 100u32, 228u32, 356u32, 484u32, 612u32, 740u32, 868u32, 996u32, 20u32, 148u32, 276u32, 404u32, 532u32,
+    660u32, 788u32, 916u32, 84u32, 212u32, 340u32, 468u32, 596u32, 724u32, 852u32, 980u32, 1108u32, 1236u32, 1364u32, 1492u32, 1620u32,
+    1748u32, 1876u32, 2004u32, 52u32, 180u32, 308u32, 436u32, 564u32, 692u32, 820u32, 948u32, 1076u32, 1204u32, 1332u32, 1460u32, 1588u32,
+    1716u32, 1844u32, 1972u32, 116u32, 244u32, 372u32, 500u32, 628u32, 756u32, 884u32, 1012u32, 1140u32, 1268u32, 1396u32, 1524u32, 1652u32,
+    1780u32, 1908u32, 2036u32, 3u32, 259u32, 515u32, 771u32, 1027u32, 1283u32, 1539u32, 1795u32, 2051u32, 2307u32, 2563u32, 2819u32, 3075u32,
+    3331u32, 3587u32, 3843u32, 131u32, 387u32, 643u32, 899u32, 1155u32, 1411u32, 1667u32, 1923u32, 2179u32, 2435u32, 2691u32, 2947u32, 3203u32,
+    3459u32, 3715u32, 3971u32, 4227u32, 4483u32, 4739u32, 4995u32, 5251u32, 5507u32, 5763u32, 6019u32, 6275u32, 6531u32, 6787u32, 7043u32, 7299u32,
+    7555u32, 7811u32, 8067u32, 67u32, 323u32, 579u32, 835u32, 1091u32, 1347u32, 1603u32, 1859u32, 2115u32, 2371u32, 2627u32, 2883u32, 3139u32,
+    3395u32, 3651u32, 3907u32, 4163u32, 4419u32, 4675u32, 4931u32, 5187u32, 5443u32, 5699u32, 5955u32, 6211u32, 6467u32, 6723u32, 6979u32, 7235u32,
+    7491u32, 7747u32, 8003u32, 195u32, 451u32, 707u32, 963u32, 1219u32, 1475u32, 1731u32, 1987u32, 2243u32, 2499u32, 2755u32, 3011u32, 3267u32,
+    3523u32, 3779u32, 4035u32, 4291u32, 4547u32, 4803u32, 5059u32, 5315u32, 5571u32, 5827u32, 6083u32, 6339u32, 6595u32, 6851u32, 7107u32, 7363u32,
+    7619u32, 7875u32, 8131u32, 35u32, 291u32, 547u32, 803u32, 1059u32, 1315u32, 1571u32, 1827u32, 2083u32, 2339u32, 2595u32, 2851u32, 3107u32,
+    3363u32, 3619u32, 3875u32, 4131u32, 4387u32, 4643u32, 4899u32, 5155u32, 5411u32, 5667u32, 5923u32, 6179u32, 6435u32, 6691u32, 6947u32, 7203u32,
+    7459u32, 7715u32, 163u32
+]
+
+priv const LEN_BITS: [u32; 259] = [
+    0u32, 0u32, 0u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 7u32, 8u32, 8u32, 8u32, 8u32, 8u32,
+    8u32, 8u32, 8u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32, 9u32,
+    9u32, 9u32, 9u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32,
+    10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32, 10u32,
+    10u32, 10u32, 10u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32,
+    11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32,
+    11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32, 11u32,
+    11u32, 11u32, 11u32, 12u32, 12u32, 12u32, 12u32, 12u32, 12u32, 12u32, 12u32, 12u32, 12u32, 12u32, 12u32, 12u32,
+    12u32, 12u32, 12u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32,
+    13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32,
+    13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32,
+    13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32,
+    13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32,
+    13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32,
+    13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32,
+    13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32, 13u32,
+    13u32, 13u32, 8u32
+]
+
+priv const DIST_SLOT_LO: [u8; 256] = [
+    0u8, 1u8, 2u8, 3u8, 4u8, 4u8, 5u8, 5u8, 6u8, 6u8, 6u8, 6u8, 7u8, 7u8, 7u8, 7u8,
+    8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+    10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8, 10u8,
+    11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8,
+    12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8,
+    13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8, 13u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8, 14u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8,
+    15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8, 15u8
+]
+
+priv const DIST_CODE: [u32; 30] = [
+    0u32, 16u32, 8u32, 24u32, 4u32, 20u32, 12u32, 28u32, 2u32, 18u32, 10u32, 26u32, 6u32, 22u32, 14u32, 30u32,
+    1u32, 17u32, 9u32, 25u32, 5u32, 21u32, 13u32, 29u32, 3u32, 19u32, 11u32, 27u32, 7u32, 23u32
+]
+
+priv const DIST_BASE: [u64; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129,
+    193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+]
+
+priv const DIST_EXTRA: [u32; 30] = [
+    0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32,
+    6u32, 7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32, 11u32, 11u32, 12u32, 12u32, 13u32, 13u32
+]
 
 priv struct BitWriter {
     priv out: Vec<u8>
@@ -19,30 +135,25 @@ priv fn BitWriter.new(cap: u64) -> BitWriter {
     BitWriter { out: Vec.with_capacity(cap), buf: 0, bits: 0 }
 }
 
-/// Writes the lowest `count` bits of `val`, LSB-first (RFC 1951 data order).
-priv fn BitWriter.write_bits(mut w: BitWriter, val: u32, count: u32) {
-    w.buf = w.buf | (val.to_u64() << w.bits.to_u64())
+/// Writes `count` (<= 32) LSB-first bits; keeps `w.bits < 32`.
+@inline(always)
+priv fn BitWriter.write_bits(mut w: BitWriter, val: u64, count: u32) {
+    w.buf = w.buf | (val << w.bits.to_u64())
     w.bits += count
+    if w.bits >= 32u32 {
+        w.out.push_u32_le((w.buf & 0xffffffffu64).to_u32())
+        w.buf = w.buf >> 32u64
+        w.bits -= 32u32
+    }
+}
+
+/// Flushes all buffered bits, zero-padding the final partial byte.
+priv fn BitWriter.align_byte(mut w: BitWriter) {
     while w.bits >= 8u32 {
         w.out.push((w.buf & 0xffu64).to_u8())
         w.buf = w.buf >> 8u64
         w.bits -= 8u32
     }
-}
-
-/// Writes a Huffman code of length `count` bits, MSB-first (RFC 1951 code order).
-priv fn BitWriter.write_code(mut w: BitWriter, code: u32, count: u32) {
-    let rev: u32 = 0
-    let c = code
-    for _ in 0..count {
-        rev = (rev << 1u32) | (c & 1u32)
-        c = c >> 1u32
-    }
-    w.write_bits(rev, count)
-}
-
-/// Aligns to the next byte boundary by padding with zero bits.
-priv fn BitWriter.align_byte(mut w: BitWriter) {
     if w.bits > 0u32 {
         w.out.push((w.buf & 0xffu64).to_u8())
         w.buf = 0
@@ -50,97 +161,33 @@ priv fn BitWriter.align_byte(mut w: BitWriter) {
     }
 }
 
-/// Writes a fixed-Huffman literal/length symbol (0..285).
-priv fn write_fixed_litlen(mut w: BitWriter, sym: u32) {
-    if sym <= 143u32 {
-        w.write_code(0x30u32 + sym, 8u32)
-    } else if sym <= 255u32 {
-        w.write_code(0x190u32 + (sym - 144u32), 9u32)
-    } else if sym <= 279u32 {
-        w.write_code(sym - 256u32, 7u32)
-    } else {
-        w.write_code(0xc0u32 + (sym - 280u32), 8u32)
-    }
-}
-
-/// Writes a match length (3..258) as fixed-Huffman symbol + extra bits.
-priv fn write_fixed_length(mut w: BitWriter, length: u64) {
-    if length <= 10 {
-        write_fixed_litlen(mut w, (254 + length).to_u32())
-        return
-    }
-    if length == 258 {
-        write_fixed_litlen(mut w, 285u32)
-        return
-    }
-    // Length base table for symbols 265..284
-    let bases: Vec<u64> = [11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227]
-    let extras: Vec<u32> = [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5]
-    let idx: u64 = 0
-    while idx + 1 < bases.len() && length >= bases[idx + 1] {
-        idx += 1
-    }
-    write_fixed_litlen(mut w, (265 + idx).to_u32())
-    let extra_bits = extras[idx]
-    if extra_bits > 0u32 {
-        w.write_bits((length - bases[idx]).to_u32(), extra_bits)
-    }
-}
-
-/// Writes a match distance (1..32768) as fixed 5-bit code + extra bits.
-priv fn write_fixed_distance(mut w: BitWriter, dist: u64) {
-    let bases: Vec<u64> = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
-    ]
-    let extras: Vec<u32> = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
-    ]
-    let idx: u64 = 0
-    while idx + 1 < bases.len() && dist >= bases[idx + 1] {
-        idx += 1
-    }
-    w.write_code(idx.to_u32(), 5u32)
-    let extra_bits = extras[idx]
-    if extra_bits > 0u32 {
-        w.write_bits((dist - bases[idx]).to_u32(), extra_bits)
-    }
-}
-
 /// Encodes `data` as uncompressed RFC 1951 stored blocks (level 0).
 pub fn deflate_stored(data: [u8]) -> Vec<u8> {
-    let w = BitWriter.new(data.len() + (data.len() / 65535) * 5 + 8)
+    let out: Vec<u8> = Vec.with_capacity(data.len() + (data.len() / 65535) * 5 + 8)
     if data.len() == 0 {
-        w.write_bits(1u32, 1u32) // BFINAL = 1
-        w.write_bits(0u32, 2u32) // BTYPE = 00 (stored)
-        w.align_byte()
-        w.out.push(0u8)
-        w.out.push(0u8)
-        w.out.push(0xffu8)
-        w.out.push(0xffu8)
-        return w.out
+        out.push(0x01u8) // BFINAL = 1, BTYPE = 00
+        out.push(0x00u8)
+        out.push(0x00u8)
+        out.push(0xffu8)
+        out.push(0xffu8)
+        return out
     }
     let pos: u64 = 0
     while pos < data.len() {
         let remaining = data.len() - pos
         let chunk = if remaining > 65535 { 65535 } else { remaining }
-        let is_final = if pos + chunk >= data.len() { 1u32 } else { 0u32 }
-        w.write_bits(is_final, 1u32)
-        w.write_bits(0u32, 2u32)
-        w.align_byte()
+        let hdr: u8 = if pos + chunk >= data.len() { 0x01u8 } else { 0x00u8 }
+        out.push(hdr)
         let len16 = chunk.to_u32()
         let nlen16 = len16 ^ 0xffffu32
-        w.out.push((len16 & 0xffu32).to_u8())
-        w.out.push(((len16 >> 8u32) & 0xffu32).to_u8())
-        w.out.push((nlen16 & 0xffu32).to_u8())
-        w.out.push(((nlen16 >> 8u32) & 0xffu32).to_u8())
-        for i in 0..chunk {
-            w.out.push(data[pos + i])
-        }
+        out.push((len16 & 0xffu32).to_u8())
+        out.push(((len16 >> 8u32) & 0xffu32).to_u8())
+        out.push((nlen16 & 0xffu32).to_u8())
+        out.push(((nlen16 >> 8u32) & 0xffu32).to_u8())
+        out.push_bytes(data[pos..pos + chunk])
         pos += chunk
     }
-    w.out
+    out
 }
 
 @inline(always)
@@ -148,7 +195,129 @@ priv fn hash3(data: [u8], pos: u64) -> u64 {
     let a = data[pos].to_u64()
     let b = data[pos + 1].to_u64()
     let c = data[pos + 2].to_u64()
-    (((a << 10) ^ (b << 5) ^ c) * 2654435761u64 >> 17) & HASH_MASK
+    ((((a << 10) ^ (b << 5) ^ c) * 2654435761u64) >> 17) & HASH_MASK
+}
+
+priv const FAST_HASH_SIZE: u64 = 65536
+priv const FAST_HASH_MASK: u64 = 65535
+
+@inline(always)
+priv fn hash3_fast(data: [u8], pos: u64) -> u64 {
+    let a = data[pos].to_u64()
+    let b = data[pos + 1].to_u64()
+    let c = data[pos + 2].to_u64()
+    ((((a << 10) ^ (b << 5) ^ c) * 2654435761u64) >> 16) & FAST_HASH_MASK
+}
+
+/// Fast 2-way direct-mapped fixed-Huffman encoder for level 1 (no chain pointer chasing).
+priv fn deflate_fast(data: [u8]) -> Vec<u8> {
+    let n = data.len()
+    let w = BitWriter.new(n / 2 + 64)
+    w.buf = 3u64 // BFINAL = 1, BTYPE = 01 (fixed Huffman)
+    w.bits = 3u32
+
+    let head0: Vec<u32> = Vec.filled(FAST_HASH_SIZE, NIL_POS)
+    let head1: Vec<u32> = Vec.filled(FAST_HASH_SIZE, NIL_POS)
+    let pos: u64 = 0
+    let match_limit = n - MIN_MATCH + 1
+
+    while pos < n {
+        let best_len: u64 = 0
+        let best_dist: u64 = 0
+
+        if pos < match_limit {
+            let h = hash3_fast(data, pos)
+            let c0 = head0[h]
+            let c1 = head1[h]
+            head1[h] = c0
+            head0[h] = pos.to_u32()
+
+            let max_l = n - pos
+            let cap_l = if max_l > MAX_MATCH { MAX_MATCH } else { max_l }
+            let p0 = data[pos]
+            let p1 = data[pos + 1]
+            let p2 = data[pos + 2]
+
+            if c0 != NIL_POS {
+                let cand = c0.to_u64()
+                let dist = pos - cand
+                if dist > 0 && dist <= MAX_WINDOW
+                    && data[cand] == p0
+                    && data[cand + 1] == p1
+                    && data[cand + 2] == p2
+                {
+                    let l: u64 = 3
+                    while l < cap_l && data[cand + l] == data[pos + l] {
+                        l += 1
+                    }
+                    best_len = l
+                    best_dist = dist
+                }
+            }
+            if c1 != NIL_POS && best_len < 32 {
+                let cand = c1.to_u64()
+                let dist = pos - cand
+                if dist > 0 && dist <= MAX_WINDOW
+                    && best_len < cap_l
+                    && data[cand + best_len] == data[pos + best_len]
+                    && data[cand] == p0
+                    && data[cand + 1] == p1
+                    && data[cand + 2] == p2
+                {
+                    let l: u64 = 3
+                    while l < cap_l && data[cand + l] == data[pos + l] {
+                        l += 1
+                    }
+                    if l > best_len {
+                        best_len = l
+                        best_dist = dist
+                    }
+                }
+            }
+        }
+
+        if best_len >= MIN_MATCH {
+            let lcode = LEN_CODE[best_len].to_u64()
+            let lbits = LEN_BITS[best_len]
+            let d1 = best_dist - 1
+            let didx = if d1 < 256 {
+                DIST_SLOT_LO[d1].to_u64()
+            } else {
+                14 + DIST_SLOT_LO[d1 >> 7].to_u64()
+            }
+            let dcode = DIST_CODE[didx].to_u64() | ((best_dist - DIST_BASE[didx]) << 5)
+            let dbits = 5u32 + DIST_EXTRA[didx]
+            w.write_bits(lcode | (dcode << lbits.to_u64()), lbits + dbits)
+            let next_pos = pos + best_len
+            if best_len <= 10 {
+                let p = pos + 1
+                while p < next_pos && p < match_limit {
+                    let h2 = hash3_fast(data, p)
+                    head1[h2] = head0[h2]
+                    head0[h2] = p.to_u32()
+                    p += 1
+                }
+            } else if next_pos - 1 < match_limit {
+                let pt = next_pos - 1
+                let h2 = hash3_fast(data, pt)
+                head1[h2] = head0[h2]
+                head0[h2] = pt.to_u32()
+            }
+            pos = next_pos
+        } else {
+            let sym = data[pos].to_u64()
+            w.write_bits(FIXED_CODE[sym].to_u64(), FIXED_LEN[sym])
+            pos += 1
+        }
+    }
+
+    w.write_bits(FIXED_CODE[256].to_u64(), FIXED_LEN[256])
+    w.align_byte()
+
+    if w.out.len() > n + 16 {
+        return deflate_stored(data)
+    }
+    w.out
 }
 
 /// Encodes `data` into a raw RFC 1951 DEFLATE stream using compression `level` (0..9).
@@ -156,89 +325,135 @@ pub fn deflate(data: [u8], level: u8) -> Vec<u8> {
     if level == 0u8 || data.len() < MIN_MATCH {
         return deflate_stored(data)
     }
+    if level == 1u8 {
+        return deflate_fast(data)
+    }
 
     let max_chain: u64 = match level {
-        1u8 => 4
-        2u8 => 8
-        3u8 => 16
+        2u8 => 4
+        3u8 => 8
+        4u8 => 12
+        5u8 => 16
+        6u8 => 20
+        7u8 => 48
+        8u8 => 96
+        _ => 256
+    }
+    let good_len: u64 = match level {
+        2u8 => 24
+        3u8 => 32
         4u8 => 32
         5u8 => 48
         6u8 => 64
-        7u8 => 128
-        8u8 => 256
-        _ => 512
+        7u8 => 96
+        8u8 => 128
+        _ => 258
+    }
+    let max_insert: u64 = match level {
+        2u8 => 6
+        3u8 => 8
+        4u8 => 12
+        5u8 => 16
+        6u8 => 24
+        7u8 => 48
+        8u8 => 96
+        _ => 258
     }
 
-    let w = BitWriter.new(data.len() / 2 + 16)
-    w.write_bits(1u32, 1u32) // BFINAL = 1
-    w.write_bits(1u32, 2u32) // BTYPE = 01 (fixed Huffman)
+    let n = data.len()
+    let w = BitWriter.new(n / 2 + 64)
+    w.buf = 3u64 // BFINAL = 1, BTYPE = 01 (fixed Huffman)
+    w.bits = 3u32
 
     let head: Vec<u32> = Vec.filled(HASH_SIZE, NIL_POS)
     let prev: Vec<u32> = Vec.filled(MAX_WINDOW, NIL_POS)
 
-    let n = data.len()
     let pos: u64 = 0
+    let match_limit = n - MIN_MATCH + 1
+
     while pos < n {
         let best_len: u64 = 0
         let best_dist: u64 = 0
 
-        if pos + MIN_MATCH <= n {
+        if pos < match_limit {
             let h = hash3(data, pos)
             let cur = head[h]
-            prev[pos & (MAX_WINDOW - 1)] = cur
+            prev[pos & WINDOW_MASK] = cur
             head[h] = pos.to_u32()
 
+            let max_l = n - pos
+            let cap_l = if max_l > MAX_MATCH { MAX_MATCH } else { max_l }
+            let p0 = data[pos]
+            let p1 = data[pos + 1]
+            let p2 = data[pos + 2]
             let steps: u64 = 0
+
             while cur != NIL_POS && steps < max_chain {
                 let cand = cur.to_u64()
                 if pos <= cand || pos - cand > MAX_WINDOW { break }
                 let dist = pos - cand
-                let max_l = n - pos
-                let cap_l = if max_l > MAX_MATCH { MAX_MATCH } else { max_l }
-                // Quick reject on best_len byte before scanning from 0
-                if best_len < cap_l && data[cand + best_len] == data[pos + best_len] {
-                    let l: u64 = 0
+                if best_len < cap_l
+                    && data[cand + best_len] == data[pos + best_len]
+                    && data[cand] == p0
+                    && data[cand + 1] == p1
+                    && data[cand + 2] == p2
+                {
+                    let l: u64 = 3
                     while l < cap_l && data[cand + l] == data[pos + l] {
                         l += 1
                     }
-                    if l >= MIN_MATCH && l > best_len {
+                    if l > best_len {
                         best_len = l
                         best_dist = dist
-                        if best_len == MAX_MATCH { break }
+                        if best_len >= good_len || best_len == cap_l { break }
                     }
                 }
-                cur = prev[cand & (MAX_WINDOW - 1)]
+                cur = prev[cand & WINDOW_MASK]
                 steps += 1
             }
         }
 
         if best_len >= MIN_MATCH {
-            write_fixed_length(mut w, best_len)
-            write_fixed_distance(mut w, best_dist)
-            // Insert intermediate positions into hash chain for better compression
+            let lcode = LEN_CODE[best_len].to_u64()
+            let lbits = LEN_BITS[best_len]
+            let d1 = best_dist - 1
+            let didx = if d1 < 256 {
+                DIST_SLOT_LO[d1].to_u64()
+            } else {
+                14 + DIST_SLOT_LO[d1 >> 7].to_u64()
+            }
+            let dcode = DIST_CODE[didx].to_u64() | ((best_dist - DIST_BASE[didx]) << 5)
+            let dbits = 5u32 + DIST_EXTRA[didx]
+            w.write_bits(lcode | (dcode << lbits.to_u64()), lbits + dbits)
+
             let end_pos = pos + best_len
-            let p = pos + 1
-            while p < end_pos && p + MIN_MATCH <= n {
+            if best_len <= max_insert {
+                let p = pos + 1
+                while p < end_pos && p < match_limit {
+                    let h2 = hash3(data, p)
+                    prev[p & WINDOW_MASK] = head[h2]
+                    head[h2] = p.to_u32()
+                    p += 1
+                }
+            } else if end_pos >= 2 && end_pos - 1 < match_limit {
+                let p = end_pos - 1
                 let h2 = hash3(data, p)
-                prev[p & (MAX_WINDOW - 1)] = head[h2]
+                prev[p & WINDOW_MASK] = head[h2]
                 head[h2] = p.to_u32()
-                p += 1
             }
             pos = end_pos
         } else {
-            write_fixed_litlen(mut w, data[pos].to_u32())
+            let sym = data[pos].to_u64()
+            w.write_bits(FIXED_CODE[sym].to_u64(), FIXED_LEN[sym])
             pos += 1
         }
     }
 
-    // End-of-block symbol (256)
-    write_fixed_litlen(mut w, 256u32)
+    w.write_bits(FIXED_CODE[256].to_u64(), FIXED_LEN[256])
     w.align_byte()
 
-    // Never bloat incompressible data: fall back to stored block if smaller
-    let stored = deflate_stored(data)
-    if stored.len() < w.out.len() {
-        return stored
+    if w.out.len() > n + 16 {
+        return deflate_stored(data)
     }
     w.out
 }

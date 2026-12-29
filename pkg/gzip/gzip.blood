@@ -93,10 +93,8 @@ pub fn compress_with_name(data: [u8], level: u8, name: Option<str>, mtime: u32) 
         .None => {}
     }
 
-    // Compressed payload
-    for i in 0..deflated.len() {
-        out.push(deflated[i])
-    }
+    // Compressed payload (bulk memcpy)
+    out.push_bytes(deflated.view_of())
 
     // 8-byte trailer: CRC32 + ISIZE (mod 2^32)
     let crc = crc32(data)
@@ -163,12 +161,19 @@ priv fn parse_header(data: [u8], start: u64) -> MemberHeader fails { Error } {
 /// and verifies CRC-32 and ISIZE on every member.
 pub fn decompress(data: [u8]) -> Vec<u8> fails { Error } {
     if data.len() < 18 { fail .UnexpectedEof }
-    let out: Vec<u8> = Vec.with_capacity(data.len() * 2)
+    let out: Vec<u8> = []
     let pos: u64 = 0
 
     while pos < data.len() {
         let hdr = parse_header(data, pos)?
-        let res = inflate_at(data, hdr.payload_offset)?
+        let cap_hint: u64 = if pos == 0 && data.len() >= 18 {
+            let isize_hint = read_u32_le(data, data.len() - 4)?.to_u64()
+            let max_hint = data.len() * 16 + 4096
+            if isize_hint <= max_hint { isize_hint } else { data.len() * 5 + 64 }
+        } else {
+            0
+        }
+        let res = inflate_at_hint(data, hdr.payload_offset, cap_hint)?
         let trailer_pos = res.next_offset
         if trailer_pos + 8 > data.len() { fail .UnexpectedEof }
 
@@ -184,10 +189,13 @@ pub fn decompress(data: [u8]) -> Vec<u8> fails { Error } {
             fail .SizeMismatch { expected: expected_size, actual: actual_size }
         }
 
-        for i in 0..res.bytes.len() {
-            out.push(res.bytes[i])
+        let next_pos = trailer_pos + 8
+        // Zero-copy fast path for single-member gzip streams (the common case)
+        if pos == 0 && next_pos == data.len() {
+            return res.bytes
         }
-        pos = trailer_pos + 8
+        out.push_bytes(res.bytes.view_of())
+        pos = next_pos
     }
 
     out
