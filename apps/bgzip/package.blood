@@ -1,0 +1,7 @@
+/// `bgzip`: drop-in gzip-compatible CLI written in pure Blood.
+Package {
+    name: "bgzip"
+    version: "0.1.0"
+    entry: "bgzip.main"
+    deps: [Dep { name: "gzip" }]
+}

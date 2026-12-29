@@ -1,0 +1,206 @@
+/// `bgzip`: pure-Blood RFC 1952 gzip CLI.
+namespace bgzip
+
+priv const MAX_FILE_BYTES: u64 = 1_000_000_000
+
+priv const HELP: str = r#"bgzip — pure-Blood RFC 1952 gzip compressor and decompressor.
+
+  bgzip [OPTIONS] FILE...
+
+Options:
+  -d, --decompress   decompress .gz files
+  -t, --test         test compressed file integrity
+  -l, --list         list compressed/uncompressed sizes and ratio
+  -k, --keep         keep input files (do not delete after compress/decompress)
+  -f, --force        overwrite existing output files
+  -o, --output PATH  write output to PATH (single input file)
+  -0 .. -9           compression level (0 = stored, 1 = fast, 6 = default, 9 = best)
+  -h, --help         show this help
+"#
+
+pub struct Failure { pub message: str }
+
+priv struct Config {
+    priv decompress: bool = false
+    priv test_only: bool = false
+    priv list_only: bool = false
+    priv keep: bool = false
+    priv force: bool = false
+    priv level: u8 = 6u8
+    priv output: Option<str> = .None
+    priv files: Vec<str> = []
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let args = std.os.args()
+    let outcome: Result<str, Failure> = try {
+        let cfg = parse_args(args)?
+        run(cfg)?
+    }
+    match outcome {
+        .Ok(text) => {
+            if text.len() > 0 {
+                std.sys.Stdio.write_out(text) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("bgzip: write failed ($e)")
+                        return 1u8
+                    }
+                }
+            }
+            0u8
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bgzip: ${err.message}")
+            1u8
+        }
+    }
+}
+
+priv fn parse_args(args: Vec<str>) -> Config fails { Failure } {
+    let cfg = Config {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        match a {
+            "-h" | "--help" => {
+                cfg.files = ["--help"]
+                return cfg
+            }
+            "-d" | "--decompress" => cfg.decompress = true
+            "-t" | "--test" => cfg.test_only = true
+            "-l" | "--list" => cfg.list_only = true
+            "-k" | "--keep" => cfg.keep = true
+            "-f" | "--force" => cfg.force = true
+            "-0" => cfg.level = 0u8
+            "-1" => cfg.level = 1u8
+            "-2" => cfg.level = 2u8
+            "-3" => cfg.level = 3u8
+            "-4" => cfg.level = 4u8
+            "-5" => cfg.level = 5u8
+            "-6" => cfg.level = 6u8
+            "-7" => cfg.level = 7u8
+            "-8" => cfg.level = 8u8
+            "-9" => cfg.level = 9u8
+            "-o" | "--output" => {
+                if i >= args.len() { fail Failure { message: "$a requires a path" } }
+                cfg.output = .Some(args[i].clone())
+                i += 1
+            }
+            _ => {
+                if a.starts_with("-") && a != "-" {
+                    fail Failure { message: "unknown option $a; see bgzip --help" }
+                }
+                cfg.files.push(a.clone())
+            }
+        }
+    }
+    cfg
+}
+
+priv fn read_all(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES) catch {
+        e => fail Failure { message: "$path: could not read file ($e)" }
+    }
+}
+
+priv fn write_all(path: str, data: [u8], force: bool) needs { std.sys.Fs } fails { Failure } {
+    if !force && (try std.sys.Fs.stat(path)).is_ok() {
+        fail Failure { message: "$path: already exists (use -f to overwrite)" }
+    }
+    std.sys.Fs.write_atomic(path, data) catch {
+        e => fail Failure { message: "$path: could not write file ($e)" }
+    }
+}
+
+priv fn strip_gz(path: str) -> str fails { Failure } {
+    if path.ends_with(".gz") && path.len() > 3 {
+        return path[0..path.len() - 3].clone()
+    }
+    fail Failure { message: "$path: unknown suffix (expected .gz); use -o PATH" }
+}
+
+priv fn run(cfg: Config) -> str needs { std.sys.Fs } fails { Failure } {
+    if cfg.files.len() == 0 || cfg.files[0] == "--help" {
+        return HELP.clone()
+    }
+    if cfg.output is .Some(_) && cfg.files.len() > 1 {
+        fail Failure { message: "-o/--output can only be used with a single input file" }
+    }
+
+    let out_text = std.bytes.Bytes.new()
+
+    if cfg.list_only {
+        out_text.push_str("  compressed  uncompressed  ratio  members  name\n")
+        for path in cfg.files {
+            let bytes = read_all(path)?
+            let info = gzip.inspect(bytes.view_of()) catch {
+                e => fail Failure { message: "$path: ${e.message()}" }
+            }
+            let ratio: u64 = if info.uncompressed_size == 0 {
+                0
+            } else if info.compressed_size >= info.uncompressed_size {
+                0
+            } else {
+                ((info.uncompressed_size - info.compressed_size) * 100) / info.uncompressed_size
+            }
+            let display_name = match info.name {
+                .Some(n) => n
+                .None => path.clone()
+            }
+            out_text.push_str("  ${info.compressed_size}  ${info.uncompressed_size}  ${ratio}%  ${info.members}  $display_name\n")
+        }
+        return out_text.to_str() ?? ""
+    }
+
+    if cfg.test_only {
+        for path in cfg.files {
+            let bytes = read_all(path)?
+            let _ = gzip.inspect(bytes.view_of()) catch {
+                e => fail Failure { message: "$path: ${e.message()}" }
+            }
+            out_text.push_str("$path: OK\n")
+        }
+        return out_text.to_str() ?? ""
+    }
+
+    if cfg.decompress {
+        for path in cfg.files {
+            let bytes = read_all(path)?
+            let plain = gzip.decompress(bytes.view_of()) catch {
+                e => fail Failure { message: "$path: ${e.message()}" }
+            }
+            let dst = match cfg.output {
+                .Some(p) => p.clone()
+                .None => strip_gz(path)?
+            }
+            write_all(dst, plain.view_of(), cfg.force)?
+            if !cfg.keep && cfg.output is .None {
+                std.sys.Fs.remove(path) catch {
+                    e => fail Failure { message: "$path: could not remove input file ($e)" }
+                }
+            }
+        }
+        return ""
+    }
+
+    for path in cfg.files {
+        let bytes = read_all(path)?
+        let fname: Option<str> = match try std.path.file_name(path) {
+            .Ok(n) => .Some(n)
+            .Err(_) => .None
+        }
+        let gz = gzip.compress_with_name(bytes.view_of(), cfg.level, fname, 0u32)
+        let dst = match cfg.output {
+            .Some(p) => p.clone()
+            .None => "$path.gz"
+        }
+        write_all(dst, gz.view_of(), cfg.force)?
+        if !cfg.keep && cfg.output is .None {
+            std.sys.Fs.remove(path) catch {
+                e => fail Failure { message: "$path: could not remove input file ($e)" }
+            }
+        }
+    }
+    ""
+}

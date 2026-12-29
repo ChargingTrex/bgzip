@@ -1,0 +1,26 @@
+namespace bgzip
+
+priv fn run_cli(line: str) -> str needs { std.sys.Fs } {
+    let words = line.split(" ")
+    let outcome: Result<str, Failure> = try {
+        let cfg = parse_args(words)?
+        run(cfg)?
+    }
+    match outcome {
+        .Ok(text) => text
+        .Err(err) => "error: ${err.message}"
+    }
+}
+
+test "compress, test, list, and decompress round-trip in MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/sample.txt", "blood blood blood gzip compression test 1234567890\n")?
+        assert run_cli("-k /sample.txt") == ""
+        assert std.sys.Fs.exists("/sample.txt.gz")?
+        assert run_cli("-t /sample.txt.gz") == "/sample.txt.gz: OK\n"
+        assert run_cli("-l /sample.txt.gz").contains("sample.txt")
+        assert run_cli("-d -k /sample.txt.gz -o /restored.txt") == ""
+        let restored = std.sys.Fs.read_regular_bounded("/restored.txt", 1024)?
+        assert restored.to_str()? == "blood blood blood gzip compression test 1234567890\n"
+    }
+}

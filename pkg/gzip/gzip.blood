@@ -1,0 +1,241 @@
+/// Pure-Blood RFC 1952 GZIP framing: header/trailer parsing, multi-member streams, and inspection.
+namespace gzip
+
+priv const ID1: u8 = 0x1fu8
+priv const ID2: u8 = 0x8bu8
+priv const CM_DEFLATE: u8 = 0x08u8
+
+priv const FHCRC: u8 = 0x02u8
+priv const FEXTRA: u8 = 0x04u8
+priv const FNAME: u8 = 0x08u8
+priv const FCOMMENT: u8 = 0x10u8
+
+@derive(Eq, Show)
+pub enum Error {
+    UnexpectedEof,
+    BadMagic,
+    UnsupportedMethod { method: u8 },
+    InvalidStream { reason: str },
+    CrcMismatch { expected: u32, actual: u32 },
+    SizeMismatch { expected: u32, actual: u32 },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .UnexpectedEof => "unexpected end of gzip stream"
+        .BadMagic => "not a gzip file (bad magic bytes)"
+        .UnsupportedMethod { method } => "unsupported compression method $method (expected 8/DEFLATE)"
+        .InvalidStream { reason } => "invalid deflate stream: $reason"
+        .CrcMismatch { expected, actual } => "CRC-32 mismatch (expected $expected, got $actual)"
+        .SizeMismatch { expected, actual } => "uncompressed size mismatch (expected $expected, got $actual)"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Info {
+    pub compressed_size: u64
+    pub uncompressed_size: u64
+    pub crc32: u32
+    pub mtime: u32
+    pub name: Option<str>
+    pub members: u32
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> u32 fails { Error } {
+    if pos + 4 > data.len() { fail .UnexpectedEof }
+    data[pos].to_u32()
+        | (data[pos + 1].to_u32() << 8u32)
+        | (data[pos + 2].to_u32() << 16u32)
+        | (data[pos + 3].to_u32() << 24u32)
+}
+
+/// Compresses `data` into a standard RFC 1952 `.gz` byte vector.
+pub fn compress(data: [u8], level: u8) -> Vec<u8> {
+    compress_with_name(data, level, .None, 0u32)
+}
+
+/// Compresses `data` into an RFC 1952 `.gz` byte vector with optional original filename and mtime.
+pub fn compress_with_name(data: [u8], level: u8, name: Option<str>, mtime: u32) -> Vec<u8> {
+    let clamped = if level > 9u8 { 9u8 } else { level }
+    let flg: u8 = match name { .Some(_) => FNAME, .None => 0u8 }
+    let xfl: u8 = if clamped >= 9u8 { 2u8 } else if clamped <= 1u8 { 4u8 } else { 0u8 }
+
+    let deflated = deflate(data, clamped)
+    let out: Vec<u8> = Vec.with_capacity(18 + deflated.len())
+
+    // 10-byte RFC 1952 header
+    out.push(ID1)
+    out.push(ID2)
+    out.push(CM_DEFLATE)
+    out.push(flg)
+    push_u32_le(mut out, mtime)
+    out.push(xfl)
+    out.push(0xffu8) // OS = unknown
+
+    // Optional null-terminated FNAME
+    match name {
+        .Some(n) => {
+            let nb = std.bytes.Bytes.new()
+            nb.push_str(n)
+            let view = nb.view_of()
+            for i in 0..view.len() {
+                if view[i] != 0u8 { out.push(view[i]) }
+            }
+            out.push(0u8)
+        }
+        .None => {}
+    }
+
+    // Compressed payload
+    for i in 0..deflated.len() {
+        out.push(deflated[i])
+    }
+
+    // 8-byte trailer: CRC32 + ISIZE (mod 2^32)
+    let crc = crc32(data)
+    let isize = (data.len() & 0xffffffffu64).to_u32()
+    push_u32_le(mut out, crc)
+    push_u32_le(mut out, isize)
+    out
+}
+
+priv struct MemberHeader {
+    priv payload_offset: u64
+    priv mtime: u32
+    priv name: Option<str>
+}
+
+priv fn parse_header(data: [u8], start: u64) -> MemberHeader fails { Error } {
+    if start + 10 > data.len() { fail .UnexpectedEof }
+    if data[start] != ID1 || data[start + 1] != ID2 { fail .BadMagic }
+    let cm = data[start + 2]
+    if cm != CM_DEFLATE { fail .UnsupportedMethod { method: cm } }
+    let flg = data[start + 3]
+    let mtime = read_u32_le(data, start + 4)?
+
+    let pos = start + 10
+
+    // Optional FEXTRA
+    if (flg & FEXTRA) != 0u8 {
+        if pos + 2 > data.len() { fail .UnexpectedEof }
+        let xlen = data[pos].to_u64() | (data[pos + 1].to_u64() << 8)
+        pos += 2 + xlen
+        if pos > data.len() { fail .UnexpectedEof }
+    }
+
+    // Optional FNAME
+    let name: Option<str> = .None
+    if (flg & FNAME) != 0u8 {
+        let name_bytes = std.bytes.Bytes.new()
+        while pos < data.len() && data[pos] != 0u8 {
+            name_bytes.push_byte(data[pos])
+            pos += 1
+        }
+        if pos >= data.len() { fail .UnexpectedEof }
+        pos += 1 // consume NUL
+        name = .Some(name_bytes.to_str() ?? "")
+    }
+
+    // Optional FCOMMENT
+    if (flg & FCOMMENT) != 0u8 {
+        while pos < data.len() && data[pos] != 0u8 { pos += 1 }
+        if pos >= data.len() { fail .UnexpectedEof }
+        pos += 1
+    }
+
+    // Optional FHCRC
+    if (flg & FHCRC) != 0u8 {
+        if pos + 2 > data.len() { fail .UnexpectedEof }
+        pos += 2
+    }
+
+    MemberHeader { payload_offset: pos, mtime: mtime, name: name }
+}
+
+/// Decompresses an RFC 1952 `.gz` stream (including multi-member concatenated streams)
+/// and verifies CRC-32 and ISIZE on every member.
+pub fn decompress(data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len() < 18 { fail .UnexpectedEof }
+    let out: Vec<u8> = Vec.with_capacity(data.len() * 2)
+    let pos: u64 = 0
+
+    while pos < data.len() {
+        let hdr = parse_header(data, pos)?
+        let res = inflate_at(data, hdr.payload_offset)?
+        let trailer_pos = res.next_offset
+        if trailer_pos + 8 > data.len() { fail .UnexpectedEof }
+
+        let expected_crc = read_u32_le(data, trailer_pos)?
+        let expected_size = read_u32_le(data, trailer_pos + 4)?
+        let actual_crc = crc32(res.bytes.view_of())
+        let actual_size = (res.bytes.len() & 0xffffffffu64).to_u32()
+
+        if actual_crc != expected_crc {
+            fail .CrcMismatch { expected: expected_crc, actual: actual_crc }
+        }
+        if actual_size != expected_size {
+            fail .SizeMismatch { expected: expected_size, actual: actual_size }
+        }
+
+        for i in 0..res.bytes.len() {
+            out.push(res.bytes[i])
+        }
+        pos = trailer_pos + 8
+    }
+
+    out
+}
+
+/// Inspects a `.gz` stream by validating all members and returning size & metadata.
+pub fn inspect(data: [u8]) -> Info fails { Error } {
+    if data.len() < 18 { fail .UnexpectedEof }
+    let pos: u64 = 0
+    let total_uncompressed: u64 = 0
+    let last_crc: u32 = 0
+    let first_mtime: u32 = 0
+    let first_name: Option<str> = .None
+    let members: u32 = 0
+
+    while pos < data.len() {
+        let hdr = parse_header(data, pos)?
+        if members == 0u32 {
+            first_mtime = hdr.mtime
+            first_name = hdr.name
+        }
+        let res = inflate_at(data, hdr.payload_offset)?
+        let trailer_pos = res.next_offset
+        if trailer_pos + 8 > data.len() { fail .UnexpectedEof }
+
+        let expected_crc = read_u32_le(data, trailer_pos)?
+        let expected_size = read_u32_le(data, trailer_pos + 4)?
+        let actual_crc = crc32(res.bytes.view_of())
+        let actual_size = (res.bytes.len() & 0xffffffffu64).to_u32()
+        if actual_crc != expected_crc {
+            fail .CrcMismatch { expected: expected_crc, actual: actual_crc }
+        }
+        if actual_size != expected_size {
+            fail .SizeMismatch { expected: expected_size, actual: actual_size }
+        }
+
+        total_uncompressed += res.bytes.len()
+        last_crc = actual_crc
+        members += 1u32
+        pos = trailer_pos + 8
+    }
+
+    Info {
+        compressed_size: data.len()
+        uncompressed_size: total_uncompressed
+        crc32: last_crc
+        mtime: first_mtime
+        name: first_name
+        members: members
+    }
+}

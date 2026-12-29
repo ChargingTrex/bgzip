@@ -1,0 +1,37 @@
+/// IEEE 802.3 CRC-32 used by RFC 1952 gzip streams.
+namespace gzip
+
+priv const CRC32_POLY: u32 = 0xedb88320u32
+
+/// Computes the 256-entry IEEE CRC-32 lookup table.
+priv fn build_crc_table() -> Vec<u32> {
+    let table: Vec<u32> = Vec.with_capacity(256)
+    for n in 0..256u32 {
+        let c = n
+        for _ in 0..8u32 {
+            if (c & 1u32) != 0u32 {
+                c = CRC32_POLY ^ (c >> 1u32)
+            } else {
+                c = c >> 1u32
+            }
+        }
+        table.push(c)
+    }
+    table
+}
+
+/// Updates a running CRC-32 state with `data`. Start with `0u32`.
+pub fn crc32_update(initial: u32, data: [u8]) -> u32 {
+    let table = build_crc_table()
+    let c = initial ^ 0xffffffffu32
+    for i in 0..data.len() {
+        let idx = ((c ^ data[i].to_u32()) & 0xffu32).to_u64()
+        c = table[idx] ^ (c >> 8u32)
+    }
+    c ^ 0xffffffffu32
+}
+
+/// Computes the IEEE 802.3 CRC-32 checksum of `data`.
+pub fn crc32(data: [u8]) -> u32 {
+    crc32_update(0u32, data)
+}

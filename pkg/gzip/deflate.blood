@@ -1,0 +1,244 @@
+/// Pure-Blood RFC 1951 DEFLATE encoder (stored blocks + fixed-Huffman LZ77).
+namespace gzip
+
+priv const MAX_WINDOW: u64 = 32768
+priv const MAX_MATCH: u64 = 258
+priv const MIN_MATCH: u64 = 3
+priv const HASH_BITS: u32 = 15u32
+priv const HASH_SIZE: u64 = 32768
+priv const HASH_MASK: u64 = 32767
+priv const NIL_POS: u32 = 0xffffffffu32
+
+priv struct BitWriter {
+    priv out: Vec<u8>
+    priv buf: u64 = 0
+    priv bits: u32 = 0
+}
+
+priv fn BitWriter.new(cap: u64) -> BitWriter {
+    BitWriter { out: Vec.with_capacity(cap), buf: 0, bits: 0 }
+}
+
+/// Writes the lowest `count` bits of `val`, LSB-first (RFC 1951 data order).
+priv fn BitWriter.write_bits(mut w: BitWriter, val: u32, count: u32) {
+    w.buf = w.buf | (val.to_u64() << w.bits.to_u64())
+    w.bits += count
+    while w.bits >= 8u32 {
+        w.out.push((w.buf & 0xffu64).to_u8())
+        w.buf = w.buf >> 8u64
+        w.bits -= 8u32
+    }
+}
+
+/// Writes a Huffman code of length `count` bits, MSB-first (RFC 1951 code order).
+priv fn BitWriter.write_code(mut w: BitWriter, code: u32, count: u32) {
+    let rev: u32 = 0
+    let c = code
+    for _ in 0..count {
+        rev = (rev << 1u32) | (c & 1u32)
+        c = c >> 1u32
+    }
+    w.write_bits(rev, count)
+}
+
+/// Aligns to the next byte boundary by padding with zero bits.
+priv fn BitWriter.align_byte(mut w: BitWriter) {
+    if w.bits > 0u32 {
+        w.out.push((w.buf & 0xffu64).to_u8())
+        w.buf = 0
+        w.bits = 0
+    }
+}
+
+/// Writes a fixed-Huffman literal/length symbol (0..285).
+priv fn write_fixed_litlen(mut w: BitWriter, sym: u32) {
+    if sym <= 143u32 {
+        w.write_code(0x30u32 + sym, 8u32)
+    } else if sym <= 255u32 {
+        w.write_code(0x190u32 + (sym - 144u32), 9u32)
+    } else if sym <= 279u32 {
+        w.write_code(sym - 256u32, 7u32)
+    } else {
+        w.write_code(0xc0u32 + (sym - 280u32), 8u32)
+    }
+}
+
+/// Writes a match length (3..258) as fixed-Huffman symbol + extra bits.
+priv fn write_fixed_length(mut w: BitWriter, length: u64) {
+    if length <= 10 {
+        write_fixed_litlen(mut w, (254 + length).to_u32())
+        return
+    }
+    if length == 258 {
+        write_fixed_litlen(mut w, 285u32)
+        return
+    }
+    // Length base table for symbols 265..284
+    let bases: Vec<u64> = [11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227]
+    let extras: Vec<u32> = [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5]
+    let idx: u64 = 0
+    while idx + 1 < bases.len() && length >= bases[idx + 1] {
+        idx += 1
+    }
+    write_fixed_litlen(mut w, (265 + idx).to_u32())
+    let extra_bits = extras[idx]
+    if extra_bits > 0u32 {
+        w.write_bits((length - bases[idx]).to_u32(), extra_bits)
+    }
+}
+
+/// Writes a match distance (1..32768) as fixed 5-bit code + extra bits.
+priv fn write_fixed_distance(mut w: BitWriter, dist: u64) {
+    let bases: Vec<u64> = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+    ]
+    let extras: Vec<u32> = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+    ]
+    let idx: u64 = 0
+    while idx + 1 < bases.len() && dist >= bases[idx + 1] {
+        idx += 1
+    }
+    w.write_code(idx.to_u32(), 5u32)
+    let extra_bits = extras[idx]
+    if extra_bits > 0u32 {
+        w.write_bits((dist - bases[idx]).to_u32(), extra_bits)
+    }
+}
+
+/// Encodes `data` as uncompressed RFC 1951 stored blocks (level 0).
+pub fn deflate_stored(data: [u8]) -> Vec<u8> {
+    let w = BitWriter.new(data.len() + (data.len() / 65535) * 5 + 8)
+    if data.len() == 0 {
+        w.write_bits(1u32, 1u32) // BFINAL = 1
+        w.write_bits(0u32, 2u32) // BTYPE = 00 (stored)
+        w.align_byte()
+        w.out.push(0u8)
+        w.out.push(0u8)
+        w.out.push(0xffu8)
+        w.out.push(0xffu8)
+        return w.out
+    }
+    let pos: u64 = 0
+    while pos < data.len() {
+        let remaining = data.len() - pos
+        let chunk = if remaining > 65535 { 65535 } else { remaining }
+        let is_final = if pos + chunk >= data.len() { 1u32 } else { 0u32 }
+        w.write_bits(is_final, 1u32)
+        w.write_bits(0u32, 2u32)
+        w.align_byte()
+        let len16 = chunk.to_u32()
+        let nlen16 = len16 ^ 0xffffu32
+        w.out.push((len16 & 0xffu32).to_u8())
+        w.out.push(((len16 >> 8u32) & 0xffu32).to_u8())
+        w.out.push((nlen16 & 0xffu32).to_u8())
+        w.out.push(((nlen16 >> 8u32) & 0xffu32).to_u8())
+        for i in 0..chunk {
+            w.out.push(data[pos + i])
+        }
+        pos += chunk
+    }
+    w.out
+}
+
+@inline(always)
+priv fn hash3(data: [u8], pos: u64) -> u64 {
+    let a = data[pos].to_u64()
+    let b = data[pos + 1].to_u64()
+    let c = data[pos + 2].to_u64()
+    (((a << 10) ^ (b << 5) ^ c) * 2654435761u64 >> 17) & HASH_MASK
+}
+
+/// Encodes `data` into a raw RFC 1951 DEFLATE stream using compression `level` (0..9).
+pub fn deflate(data: [u8], level: u8) -> Vec<u8> {
+    if level == 0u8 || data.len() < MIN_MATCH {
+        return deflate_stored(data)
+    }
+
+    let max_chain: u64 = match level {
+        1u8 => 4
+        2u8 => 8
+        3u8 => 16
+        4u8 => 32
+        5u8 => 48
+        6u8 => 64
+        7u8 => 128
+        8u8 => 256
+        _ => 512
+    }
+
+    let w = BitWriter.new(data.len() / 2 + 16)
+    w.write_bits(1u32, 1u32) // BFINAL = 1
+    w.write_bits(1u32, 2u32) // BTYPE = 01 (fixed Huffman)
+
+    let head: Vec<u32> = Vec.filled(HASH_SIZE, NIL_POS)
+    let prev: Vec<u32> = Vec.filled(MAX_WINDOW, NIL_POS)
+
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        let best_len: u64 = 0
+        let best_dist: u64 = 0
+
+        if pos + MIN_MATCH <= n {
+            let h = hash3(data, pos)
+            let cur = head[h]
+            prev[pos & (MAX_WINDOW - 1)] = cur
+            head[h] = pos.to_u32()
+
+            let steps: u64 = 0
+            while cur != NIL_POS && steps < max_chain {
+                let cand = cur.to_u64()
+                if pos <= cand || pos - cand > MAX_WINDOW { break }
+                let dist = pos - cand
+                let max_l = n - pos
+                let cap_l = if max_l > MAX_MATCH { MAX_MATCH } else { max_l }
+                // Quick reject on best_len byte before scanning from 0
+                if best_len < cap_l && data[cand + best_len] == data[pos + best_len] {
+                    let l: u64 = 0
+                    while l < cap_l && data[cand + l] == data[pos + l] {
+                        l += 1
+                    }
+                    if l >= MIN_MATCH && l > best_len {
+                        best_len = l
+                        best_dist = dist
+                        if best_len == MAX_MATCH { break }
+                    }
+                }
+                cur = prev[cand & (MAX_WINDOW - 1)]
+                steps += 1
+            }
+        }
+
+        if best_len >= MIN_MATCH {
+            write_fixed_length(mut w, best_len)
+            write_fixed_distance(mut w, best_dist)
+            // Insert intermediate positions into hash chain for better compression
+            let end_pos = pos + best_len
+            let p = pos + 1
+            while p < end_pos && p + MIN_MATCH <= n {
+                let h2 = hash3(data, p)
+                prev[p & (MAX_WINDOW - 1)] = head[h2]
+                head[h2] = p.to_u32()
+                p += 1
+            }
+            pos = end_pos
+        } else {
+            write_fixed_litlen(mut w, data[pos].to_u32())
+            pos += 1
+        }
+    }
+
+    // End-of-block symbol (256)
+    write_fixed_litlen(mut w, 256u32)
+    w.align_byte()
+
+    // Never bloat incompressible data: fall back to stored block if smaller
+    let stored = deflate_stored(data)
+    if stored.len() < w.out.len() {
+        return stored
+    }
+    w.out
+}
