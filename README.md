@@ -1,5 +1,7 @@
 # bgzip
 
+[![BloodPkg](https://bloodpkg.org/badge/chargingtrex/bgzip.svg)](https://bloodpkg.org/pkg/chargingtrex/bgzip/)
+
 Pure-Blood RFC 1952 `gzip` compressor, decompressor, and CLI — featuring RFC 1951 DEFLATE/INFLATE and slice-by-4 CRC-32 with zero FFI.
 
 ## Packages
